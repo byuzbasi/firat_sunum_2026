@@ -1,0 +1,1178 @@
+---
+title: "Spatial Data Analysis"
+subtitle: "İstatistik Öğrencileri İçin"
+author: "Prof. Dr. Bahadır Yüzbaşı"
+date: today
+format:
+  revealjs:
+    theme: simple
+    slide-number: true
+    transition: fade
+    incremental: true
+    chalkboard: true
+    smaller: true
+    math: mathjax
+    self-contained: false
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+pkgs <- c(
+  "sf", "sp", "ggplot2", "dplyr", "tmap", "spdep",
+  "gstat", "GWmodel", "remotes", "leaflet", "htmltools",
+  "viridis", "scales", "tidyr"
+)
+
+need <- pkgs[!sapply(pkgs, requireNamespace, quietly = TRUE)]
+if (length(need) > 0) install.packages(need)
+
+if (!requireNamespace("TRmaps", quietly = TRUE)) {
+  remotes::install_github("htastan/TRmaps")
+}
+
+library(sf)
+library(sp)
+library(ggplot2)
+library(dplyr)
+library(tmap)
+library(spdep)
+library(gstat)
+library(GWmodel)
+library(TRmaps)
+library(leaflet)
+library(htmltools)
+library(viridis)
+library(scales)
+library(tidyr)
+
+theme_set(theme_minimal(base_size = 16))
+tmap_mode("plot")
+```
+
+---
+
+### Prof. Dr. Bahadır Yüzbaşı, PhD  
+- Professor of Statistics & Econometrics
+- Elected Member of International Statistical Institute (2023–)
+- Department of Econometrics, İnönü University, Malatya, Turkey
+
+
+📅 `r format(Sys.Date(), '%d %B %Y')`
+
+
+**Akademik bağlantılar**
+
+- AVESIS: <https://avesis.inonu.edu.tr/bahadir.yuzbasi>
+- GitHub: <https://github.com/byuzbasi>
+
+**İletişim**
+
+- <b.yzb@hotmail.com>
+- <bahadir.yuzbasi@inonu.edu.tr>
+
+
+<div style="position:absolute; right:1px; bottom:20px;">
+  <img src="turkiye_kapak_haritasi.jpeg" style="width:400px !important; max-width:none;">
+</div>
+
+---
+
+## Sunumun Odağı
+
+- EKK (OLS) modeline giriş
+- GWR (Geographically Weighted Regression) ana modeldir
+- Uygulama kısmı Türkiye verisi mantığıyla ilerler
+- Görsel anlatım ön plandadır
+- Global Moran, LISA ve GWR birlikte yorumlanır
+
+
+
+
+---
+
+## TRmaps ile Türkiye Mekânsal Veri Altyapısı
+
+```{r}
+data("tr_nuts1", package = "TRmaps")
+data("tr_nuts2", package = "TRmaps")
+data("tr_nuts3", package = "TRmaps")
+tr_nuts3
+```
+
+```{r}
+#| label: trmaps-name-fix
+#| include: false
+
+name_candidates <- c(
+  "NUTS3_name", "NAME_1", "name", "il_adi", "province", "Province",
+  "ADM1_TR", "ADM1_EN", "NUTS_NAME", "NUTS_NAME_3", "IL_ADI", "Il"
+)
+
+label_var <- name_candidates[name_candidates %in% names(tr_nuts3)][1]
+
+if (is.na(label_var) || length(label_var) == 0) {
+  label_var <- names(tr_nuts3)[1]
+}
+
+tr_nuts3$label_name <- as.character(tr_nuts3[[label_var]])
+tr_sf <- tr_nuts3 |>
+  st_transform(3857)
+```
+
+---
+
+## Türkiye NUTS-1 Haritası
+
+```{r}
+# centroid hesapla
+tr_nuts1_cent <- st_centroid(tr_nuts1)
+
+ggplot(tr_nuts1) +
+  geom_sf(aes(fill = NUTS1_name), color = "white", linewidth = 0.25) +
+geom_sf_text(
+  data = tr_nuts1_cent,
+  aes(label = NUTS1_name),
+  size = 3.5,
+  fontface = "bold",
+  color = "black"
+) +
+  labs(
+    title = "Türkiye NUTS-1 Bölgeleri",
+    fill = "Bölgeler"
+  ) +
+  theme_void() +
+  theme(legend.position = "none")
+```
+
+---
+
+## Türkiye NUTS-2 Haritası
+
+```{r}
+# centroid yerine daha güvenli yöntem
+tr_nuts2_cent <- st_point_on_surface(tr_nuts2)
+
+ggplot(tr_nuts2) +
+  geom_sf(aes(fill = NUTS2_code), color = "white", linewidth = 0.20) +
+  geom_sf_text(
+    data = tr_nuts2_cent,
+    aes(label = NUTS2_code),
+    size = 2.5,
+    fontface = "bold"
+  ) +
+  labs(
+    title = "Türkiye NUTS-2 Alt Bölgeleri",
+    fill = "Kod"
+  ) +
+  theme_void() +
+  theme(legend.position = "none")
+```
+
+---
+
+## Türkiye NUTS-3 Haritası
+
+```{r}
+tr_nuts3_cent <- st_point_on_surface(tr_nuts3)
+
+ggplot(tr_nuts3) +
+  geom_sf(fill = "grey87", color = "white", linewidth = 0.12) +
+  geom_sf_text(
+    data = tr_nuts3_cent,
+    aes(label = name_tr),   # değişken adını kontrol et (örn: NAME_1 olabilir)
+    size = 2
+  ) +
+  labs(title = "Türkiye İller Haritası (NUTS-3)") +
+  theme_void()
+```
+
+---
+
+## Türkiye İçin Örnek Uygulama Verisi
+
+Aşağıda, GWR mantığını net göstermek için il düzeyinde mekânsal desen içeren bir örnek veri yapısı oluşturuyoruz.
+
+```{r}
+set.seed(123)
+
+tr_sf <- tr_nuts3 |>
+  st_transform(3857)
+
+tr_sf$label_name <- tr_nuts3$label_name
+
+cent <- st_centroid(tr_sf)
+coords <- st_coordinates(cent)
+
+tr_sf$X <- coords[,1]
+tr_sf$Y <- coords[,2]
+
+tr_sf$x1 <- scale(tr_sf$X)[,1] + rnorm(nrow(tr_sf), sd = 0.35)
+tr_sf$x2 <- scale(tr_sf$Y)[,1] + rnorm(nrow(tr_sf), sd = 0.35)
+
+beta1 <- 1 + 0.8 * scale(tr_sf$X)[,1]
+beta2 <- -0.5 + 0.9 * scale(tr_sf$Y)[,1]
+
+tr_sf$y <- 10 + beta1 * tr_sf$x1 + beta2 * tr_sf$x2 + rnorm(nrow(tr_sf), sd = 0.5)
+
+summary(st_drop_geometry(tr_sf)[, c("y", "x1", "x2")])
+```
+
+---
+
+#### Bağımlı Değişken Haritası
+
+```{r}
+ggplot(tr_sf) +
+  geom_sf(aes(fill = y), color = "white", linewidth = 0.1) +
+    geom_sf_text(
+    data = tr_nuts3_cent,
+    aes(label = name_tr),   # değişken adını kontrol et (örn: NAME_1 olabilir)
+    size = 2
+  ) +
+  scale_fill_viridis_c(option = "C", direction = 1) +
+  labs(title = "Bağımlı Değişken (y)", fill = "y") +
+  theme_void()
+```
+
+---
+
+#### Açıklayıcı Değişken x1
+
+```{r}
+ggplot(tr_sf) +
+  geom_sf(aes(fill = x1), color = "white", linewidth = 0.1) +
+    geom_sf_text(
+    data = tr_nuts3_cent,
+    aes(label = name_tr),   # değişken adını kontrol et (örn: NAME_1 olabilir)
+    size = 2
+  ) +
+  scale_fill_viridis_c(option = "B", direction = -1) +
+  labs(title = "Açıklayıcı Değişken x1", fill = "x1") +
+  theme_void()
+```
+
+---
+
+#### Açıklayıcı Değişken x2
+
+```{r}
+ggplot(tr_sf) +
+  geom_sf(aes(fill = x2), color = "white", linewidth = 0.1) +
+  geom_sf_text(
+    data = tr_nuts3_cent,
+    aes(label = name_tr),   # değişken adını kontrol et (örn: NAME_1 olabilir)
+    size = 2
+  ) +
+  scale_fill_viridis_c(option = "D", direction = -1) +
+  labs(title = "Açıklayıcı Değişken x2", fill = "x2") +
+  theme_void()
+```
+
+---
+
+#### İnteraktif Türkiye Haritası
+
+```{r}
+#| echo: false
+tr_leaf <- st_transform(tr_sf, 4326)
+pal_y <- colorNumeric("viridis", domain = tr_leaf$y)
+
+leaflet(tr_leaf) |>
+  addProviderTiles(providers$CartoDB.Positron) |>
+  addPolygons(
+    fillColor = ~pal_y(y),
+    color = "white",
+    weight = 1,
+    fillOpacity = 0.85,
+    label = ~as.character(label_name),
+    popup = ~paste0(
+      "<b>İl:</b> ", label_name, "<br>",
+      "<b>y:</b> ", round(y, 3), "<br>",
+      "<b>x1:</b> ", round(x1, 3), "<br>",
+      "<b>x2:</b> ", round(x2, 3)
+    )
+  ) |>
+  addLegend(
+    pal = pal_y,
+    values = ~y,
+    title = "y",
+    position = "bottomright"
+  )
+```
+
+---
+
+
+## Global Model: OLS {.nonincremental}
+
+- OLS modeli tüm gözlemler için **tek bir global ilişki** varsayar  
+- Katsayılar **mekâna göre değişmez**  
+- Amaç, gözlenen değerler ile model tahminleri arasındaki farkı en aza indirmektir  
+
+$$
+y_i = \beta_0 + \beta_1 x_{i1} + \beta_2 x_{i2} + \cdots + \beta_p x_{ip} + \varepsilon_i
+$$
+
+
+- $y_i$: $i$. gözlem için **bağımlı değişken**
+- $x_{ij}$: $i$. gözlem için $j$. **bağımsız değişken**
+- $\beta_0$: **sabit terim**, tüm açıklayıcı değişkenler sıfırken beklenen değer
+- $\beta_j \; (j=1,\ldots,p)$: $j$. açıklayıcı değişkenin etkisini gösteren **regresyon katsayısı**
+- $p$: modeldeki **bağımsız değişken sayısı**
+- $\varepsilon_i$: **hata terimi**, modelin açıklayamadığı kısım
+
+
+
+---
+
+#### OLS'nin Tahmin Amacı
+
+$$
+\min_{\beta_0,\beta_1,\ldots,\beta_p} \sum_{i=1}^{n} \varepsilon_i^2
+$$
+
+- Yani amaç, **hata kareleri toplamını minimize eden** katsayıları bulmaktır
+
+#### Temel Varsayım
+
+- OLS modeli, değişkenler arasındaki ilişkinin **mekân boyunca sabit** olduğunu varsayar
+- Bu nedenle **mekânsal heterojenliği** doğrudan dikkate almaz
+
+#### Varsayımlar
+
+- Doğrusallık  
+- Bağımsızlık  
+- Sabit varyans (homoskedastisite)  
+- Hata terimlerinin ortalaması sıfır  
+
+
+
+---
+
+### OLS Modelinin Sınırlılığı
+
+- Mekânsal verilerde komşu gözlemler bağımsız değildir  
+- İlişki mekâna göre değişebilir  
+
+### Sonuç
+
+- Artıklarda mekânsal bağımlılık kalır  
+- Model yanlış spesifiye edilmiş olabilir  
+
+---
+
+## GWR: Geographically Weighted Regression
+
+- GWR, regresyon katsayılarının **mekâna göre değişmesine** izin verir  
+- Amaç: **mekânsal heterojenliği modellemek**
+
+---
+
+## Global vs Yerel Model
+
+### OLS (Global)
+- Tek model:
+$$
+y = X\beta + \varepsilon
+$$
+
+### GWR (Yerel)
+- Her nokta için ayrı model:
+$$
+y_i = \beta_0(u_i,v_i) + \sum_{k=1}^{p} \beta_k(u_i,v_i)x_{ik} + \varepsilon_i
+$$
+
+👉 Katsayılar konuma bağlıdır
+
+---
+
+## Temel Fikir
+
+- Yakın gözlemler → daha önemli  
+- Uzak gözlemler → daha az önemli  
+
+👉 Bu, **ağırlıklandırma** ile yapılır
+
+---
+
+## Uzaklık Matrisi
+
+$$
+D = [d_{ij}]
+$$
+
+- $d_{ij}$: $i$ ve $j$ gözlemleri arasındaki mesafe  
+
+### Örnek (Euclidean):
+$$
+d_{ij} = \sqrt{(u_i-u_j)^2 + (v_i-v_j)^2}
+$$
+
+---
+
+## Ağırlık Fonksiyonu
+
+$$
+w_{ij} = K(d_{ij})
+$$
+
+- Kernel fonksiyonu ile belirlenir  
+- Mesafe arttıkça ağırlık azalır  
+
+
+#### Örnek: Gaussian Kernel
+
+$$
+w_{ij} = \exp\left(-\frac{d_{ij}^2}{b^2}\right)
+$$
+
+- $b$: bandwidth (ölçek parametresi)
+
+---
+
+## GWR Tahmin (Minimizasyon)
+
+Her $i$ noktası için:
+
+$$
+\min_{\beta(u_i,v_i)} \sum_{j=1}^{n} w_{ij}\left(y_j - x_j^T \beta(u_i,v_i)\right)^2
+$$
+
+👉 Bu **ağırlıklı en küçük kareler (WLS)** problemidir
+
+
+
+#### Çözüm (Kapalı Form)
+
+$$
+\hat{\beta}(u_i,v_i) = (X^T W_i X)^{-1} X^T W_i y
+$$
+
+- $W_i$: $i$ noktası için ağırlık matrisi aşağıdaki gibidir
+
+
+$$
+W_i =
+\begin{pmatrix}
+w_{i1} & 0 & \cdots & 0 \\
+0 & w_{i2} & \cdots & 0 \\
+\vdots & \vdots & \ddots & \vdots \\
+0 & 0 & \cdots & w_{in}
+\end{pmatrix}
+$$
+
+---
+
+## Kernel Fonksiyonları
+
+| Kernel | Formül | Özellik | Ne Zaman Kullanılır |
+|------|--------|--------|----------------|
+| Gaussian | $\exp(-d^2/b^2)$ | Sürekli, smooth | Genel kullanım, stabil sonuç |
+| Exponential | $\exp(-d/b)$ | Daha hızlı azalma | Daha lokal yapı |
+| Bisquare | $(1-(d/b)^2)^2$ | Compact support | Gürültü varsa |
+| Tricube | $(1-(d/b)^3)^3$ | Daha yumuşak cutoff | Dengeli |
+| Boxcar | 1 if $d<b$ | Sert sınır | Basit model |
+
+---
+
+## Kernel Karşılaştırma
+
+- Gaussian → en stabil  
+- Bisquare → outlier'a dayanıklı  
+- Adaptive kernel → veri yoğunluğu değişkense daha iyi  
+
+👉 En yaygın: **Gaussian + Adaptive bandwidth**
+
+---
+
+## Bandwidth (b)
+
+- Modelin “yerelliğini” belirler  
+
+### Küçük b:
+- Çok lokal  
+- Overfitting riski  
+
+### Büyük b:
+- Global modele yaklaşır  
+
+---
+
+## Bandwidth Seçimi
+
+#### 1. Cross Validation (CV)
+
+$$
+CV(b) = \sum (y_i - \hat{y}_{-i})^2
+$$
+
+👉 minimize edilir
+
+
+#### 2. AIC
+
+$$
+AIC = 2n \ln(\hat{\sigma}) + n \ln(2\pi) + n + tr(S)
+$$
+
+#### 3. AICc (DÜZELTİLMİŞ)
+
+$$
+AICc = AIC + \frac{2\,tr(S)(tr(S)+1)}{n - tr(S) -1}
+$$
+
+👉 Küçük örneklemler için daha doğru
+
+---
+
+#### S Matrisi (Hat Matrix)
+
+GWR tahminleri şu şekilde ifade edilebilir:
+
+$$
+\hat{y} = S y
+$$
+
+- $S$: **smoothing (hat) matrix**  
+- Gözlenen değerleri tahmin edilen değerlere dönüştürür  
+
+$$
+S = X (X^T W_i X)^{-1} X^T W_i
+$$
+
+- $W_i$: her nokta için farklı ağırlık matrisi  
+
+👉 Bu nedenle GWR’de **tek bir global S matrisi yoktur**
+
+
+
+- $\text{tr}(S)$: Etkin Parametre Sayısı
+- Modelin **karmaşıklığını ölçer**
+- AIC ve AICc içinde kullanılır  
+
+---
+
+## Fixed vs Adaptive Bandwidth
+
+| Tür | Özellik |
+|-----|--------|
+| Fixed | Sabit mesafe |
+| Adaptive | Sabit komşu sayısı |
+
+👉 Adaptive → düzensiz veri için daha iyi
+
+---
+
+## SONUÇ
+
+- GWR, **mekânsal heterojenliği yakalar**
+- Ancak:
+  - Çok değişkenli modelde dikkat  
+  - Multicollinearity olabilir  
+
+
+- OLS → global model  
+- GWR → yerel model  
+
+👉 “Her yer aynı değildir” yaklaşımı
+
+
+---
+
+
+
+---
+
+## Gerçek Veri Uygulaması: Türkiye İlleri
+
+```{r echo=FALSE}
+source("turkey_spatial_analysis_explained.R")
+```
+
+- Bu bölümde Türkiye'nin **81 ili** için gerçek veri üzerinde mekânsal analiz uygulanmaktadır.
+- Analiz akışı şu şekildedir:
+
+1. Veri hazırlama  
+2. OLS modeli  
+3. Global Moran's I  
+4. LISA analizi  
+5. GWR modeli  
+6. OLS ve GWR artıklarının karşılaştırılması  
+
+👉 Amaç, global modelin yeterli olup olmadığını ve yerel modelin ne kadar iyileştirme sağladığını göstermektir.
+
+---
+
+## Kullanılan Veri Seti
+
+- Gözlem birimi: **iller**
+- Temel değişkenler:
+  - `Number_of_Case` : vaka sayısı
+  - `population` : nüfus
+  - `area` : yüzölçümü
+
+- Bu değişkenlerden aşağıdaki analiz değişkenleri türetilmiştir:
+
+$\text{case\_rate} = 100000 \times \frac{\text{Number\_of\_Case}}{\text{population}}$
+
+$\text{pop\_density} = \frac{\text{population}}{\text{area}}$
+
+$\log(\text{population}), \qquad \log(\text{density})$
+
+- Böylece:
+  - bağımlı değişken: `case_rate`
+  - açıklayıcı değişkenler:
+    - `log_population`
+    - `log_density`
+
+olarak belirlenmiştir.
+
+---
+
+## Mekânsal Veri ile Eşleştirme
+
+- Gerçek veri, `TRmaps` paketindeki Türkiye il poligonları ile birleştirilmiştir.
+- Bu işlemden önce il adları Türkçe karakter uyumuna göre düzeltilmiştir.
+- Amaç, sayısal veriyi doğrudan harita üzerinde analiz edilebilir hale getirmektir.
+
+```{r echo=FALSE}
+tr_sf %>% 
+  st_drop_geometry() %>% 
+  dplyr::select(label_name, Number_of_Case, population, case_rate, log_density) %>% 
+  head()
+```
+
+👉 Bu tablo, veri ile harita eşleştirmesinin başarılı olduğunu göstermektedir.
+
+---
+
+#### İl Bazında Vaka Oranı
+
+```{r echo=FALSE}
+p_case_rate
+```
+
+- Bu harita, **100.000 kişi başına düşen vaka oranının** iller arasında nasıl dağıldığını göstermektedir.
+- Renk yoğunluğu arttıkça vaka oranı da artmaktadır.
+
+- Harita incelendiğinde:
+  - bazı bölgelerde yüksek vaka yoğunluğu,
+  - bazı bölgelerde ise daha düşük oranlar görülmektedir.
+
+👉 Bu durum, verinin mekânsal olarak **homojen olmadığını** göstermektedir.
+
+👉 Dolayısıyla ileride kurulacak modelin de mekânsal farklılıkları dikkate alması gerekebilir.
+
+---
+
+#### Log Nüfus Yoğunluğu Haritası
+
+```{r echo=FALSE}
+p_density
+```
+
+- Bu harita, illerin **logaritmik nüfus yoğunluğunu** göstermektedir.
+- Log dönüşümü, çok büyük değerlerin etkisini azaltarak dağılımı daha dengeli hale getirir.
+
+- Harita incelendiğinde:
+  - büyükşehirlerin ve yoğun nüfuslu bölgelerin ayrıştığı,
+  - kırsal bölgelerin daha düşük yoğunlukta olduğu açıkça görülmektedir.
+
+👉 Açıklayıcı değişkenin bile mekânda güçlü bir farklılık göstermesi, etkilerin sabit olmayabileceğini düşündürmektedir.
+
+---
+
+## Global Model: OLS
+
+Kurulan global model şu şekildedir:
+
+$\text{case\_rate}_i=\beta_0+\beta_1 \log(\text{population}_i)+\beta_2 \log(\text{density}_i)+\varepsilon_i$
+
+```{r echo=FALSE}
+ols_fit <- lm(case_rate ~ log_population + log_density, data = st_drop_geometry(tr_sf))
+summary(ols_fit)
+```
+
+- Bu model, tüm Türkiye için **tek bir ortak katsayı seti** tahmin etmektedir.
+- Yani nüfus ve yoğunluk etkisinin bütün illerde aynı olduğu varsayılmaktadır.
+
+👉 Bu nedenle OLS modeli, **global bir modeldir**.
+
+---
+
+## OLS Modelinin Yorumu
+
+- OLS modeli ilk aşamada genel ilişkiyi görmek için kullanışlıdır.
+- Ancak mekânsal veri söz konusu olduğunda şu varsayım kritik hale gelir:
+
+👉 **artıkların bağımsız olması**
+
+- Eğer artıklar mekânda kümeleniyorsa:
+  - model eksik spesifiye edilmiş olabilir
+  - bazı mekânsal etkiler açıklanamamış olabilir
+  - global model yeterli olmayabilir
+
+Bu nedenle bir sonraki adımda artıkların haritası incelenmektedir.
+
+---
+
+#### OLS Artık Haritası
+
+```{r echo=FALSE}
+tr_sf$ols_resid <- resid(ols_fit)
+tr_sf$ols_fitted <- fitted(ols_fit)
+
+p_ols_resid <- ggplot(tr_sf) +
+  geom_sf(aes(fill = ols_resid), color = "white", linewidth = 0.1) +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red") +
+  labs(title = "OLS Residual Map", fill = "Residual") +
+  theme_void()
+
+p_ols_resid
+```
+
+- Bu harita, OLS modelinin **açıklayamadığı kısmı**, yani artıkları göstermektedir.
+
+Renk yorumu:
+- **Kırmızı bölgeler** → modelin düşük tahmin yaptığı yerler
+- **Mavi bölgeler** → modelin yüksek tahmin yaptığı yerler
+- **Beyaz bölgeler** → daha küçük hata
+
+👉 Eğer artıklar rastgele dağılmıyorsa, modelin açıklayamadığı bir mekânsal yapı vardır.
+
+---
+
+## Komşuluk Yapısı ve Ağırlık Matrisi
+
+- Moran’s I ve LISA analizleri için önce komşuluk yapısı tanımlanır.
+
+```{r echo=TRUE}
+nb <- poly2nb(tr_sf)
+lw <- nb2listw(nb, style = "W", zero.policy = TRUE)
+
+summary(card(nb))
+```
+
+- Burada komşuluk ilişkisi, illerin **ortak sınır paylaşmasına** göre oluşturulmuştur.
+- `lw` nesnesi, mekânsal ağırlık matrisinin satır-standardize edilmiş halidir.
+
+👉 Bu yapı sayesinde her ilin komşuları ile ilişkisi nicel olarak modele dahil edilebilir.
+
+---
+
+## Global Moran’s I: OLS Artıkları
+
+```{r echo=FALSE}
+moran_ols <- moran.test(tr_sf$ols_resid, lw, zero.policy = TRUE)
+moran_ols
+```
+
+- Global Moran’s I testi şu soruyu cevaplar:
+
+👉 **OLS artıklarında mekânsal bağımlılık var mı?**
+
+Hipotez:
+$H_0: \text{Artıklar mekânsal olarak bağımsızdır}$
+
+- Eğer p-değeri küçükse:
+  - artıklar rastgele değildir
+  - mekânsal bağımlılık vardır
+  - OLS modeli bu yapıyı açıklayamamıştır
+
+👉 Bu durumda global model yeterli değildir.
+
+---
+
+#### Moran Scatter Plot
+
+```{r echo=FALSE}
+moran.plot(
+  tr_sf$ols_resid,
+  lw,
+  labels = FALSE,
+  pch = 19,
+  cex = 0.7,
+  zero.policy = TRUE
+)
+```
+
+- X ekseni: standartlaştırılmış artıklar
+- Y ekseni: komşu illerin ortalama artık değeri, yani **spatial lag**
+
+- Noktaların pozitif eğimli bir doğru etrafında toplanması,
+  **pozitif mekânsal otokorelasyona** işaret eder.
+
+👉 Yani benzer artıklar mekânda birlikte kümelenmektedir.
+
+👉 Bu da OLS modelinin artıklarında hâlâ açıklanamayan mekânsal yapı olduğunu gösterir.
+
+---
+
+#### LISA: Yerel Mekânsal Bağımlılık
+
+Global Moran’s I bize yalnızca genel bir özet sunar.
+
+LISA ise şu soruya cevap verir: 👉 **Mekânsal bağımlılık tam olarak nerede ortaya çıkıyor?**
+
+```{r echo=TRUE}
+lisa <- localmoran(tr_sf$ols_resid, lw, zero.policy = TRUE)
+lisa_df <- as.data.frame(lisa)
+
+tr_sf$lisa_I <- lisa_df[[1]]
+tr_sf$lisa_z <- lisa_df[[4]]
+tr_sf$lisa_p <- lisa_df[[5]]
+
+head(cbind(lisa_I=tr_sf$lisa_I, lisa_z=tr_sf$lisa_z, lisa_p=tr_sf$lisa_p))
+```
+
+---
+
+#### Bu tablo, her il için hesaplanan **yerel Moran (LISA) istatistiklerini** göstermektedir.
+
+- `lisa_I` :  
+  - Yerel Moran istatistiğidir  
+  - Pozitif değer → benzer değerlerle kümelenme  
+  - Negatif değer → mekânsal aykırılık (komşulardan farklılık)
+
+- `lisa_z` :  
+  - Standartlaştırılmış test istatistiğidir (z-score)  
+  - İstatistiksel anlamlılığı değerlendirmek için kullanılır  
+
+- `lisa_p` :  
+  - p-değeridir  
+  - Genellikle:  
+    - \( p < 0.05 \) → anlamlı mekânsal yapı  
+    - \( p > 0.05 \) → anlamlı değil  
+
+👉 Bu değerler kullanılarak iller aşağıdaki kümelere ayrılır:
+
+- High–High  
+- Low–Low  
+- High–Low  
+- Low–High 
+
+---
+
+#### LISA Kategorileri (Görsel Yorum)
+
+<center>
+![](morans_i_explainer.webp){width=50%}
+</center>
+
+- **Sağ üst:** High–High → pozitif mekânsal otokorelasyon (yüksek kümelenme)  
+- **Sol alt:** Low–Low → pozitif mekânsal otokorelasyon (düşük kümelenme)  
+- **Sağ alt & sol üst:** negatif mekânsal otokorelasyon (mekânsal aykırılık)  
+
+#### LISA, mekânsal bağımlılığın nerede olduğunu gösterir.
+
+---
+
+#### LISA Küme Sınıflandırması
+
+- LISA sonuçları kullanılarak iller aşağıdaki kümelere ayrılır:
+
+```{r echo=FALSE}
+z_resid <- scale(tr_sf$ols_resid)[, 1]
+lag_resid <- lag.listw(lw, z_resid, zero.policy = TRUE)
+
+tr_sf$lisa_cluster <- "Not significant"
+sig <- tr_sf$lisa_p < 0.05
+
+tr_sf$lisa_cluster[sig & z_resid > 0 & lag_resid > 0] <- "High-High"
+tr_sf$lisa_cluster[sig & z_resid < 0 & lag_resid < 0] <- "Low-Low"
+tr_sf$lisa_cluster[sig & z_resid > 0 & lag_resid < 0] <- "High-Low"
+tr_sf$lisa_cluster[sig & z_resid < 0 & lag_resid > 0] <- "Low-High"
+
+table(tr_sf$lisa_cluster)
+```
+
+Kategoriler:
+- **High-High** → yüksek değerler yüksek komşularla kümelenmiş
+- **Low-Low** → düşük değerler düşük komşularla kümelenmiş
+- **High-Low** → mekânsal aykırılık
+- **Low-High** → mekânsal aykırılık
+- **Not significant** → anlamlı yerel yapı yok
+
+---
+
+## LISA Küme Haritası
+
+```{r echo=FALSE}
+p_lisa <- ggplot(tr_sf) +
+  geom_sf(aes(fill = lisa_cluster), color = "white", linewidth = 0.1) +
+  scale_fill_manual(values = c(
+    "High-High" = "#b2182b",
+    "Low-Low" = "#2166ac",
+    "High-Low" = "#ef8a62",
+    "Low-High" = "#67a9cf",
+    "Not significant" = "grey85"
+  )) +
+  labs(title = "LISA Cluster Map (OLS Residuals)", fill = "Cluster") +
+  theme_void()
+
+p_lisa
+```
+
+- Bu harita, mekânsal bağımlılığın **yerini** göstermektedir.
+- Yani artık yalnızca bağımlılık var mı sorusunu değil, **hangi bölgelerde daha belirgin** olduğunu da görebiliyoruz.
+
+👉 LISA, global modelin yetersiz kaldığı yerleri görsel olarak ortaya koymaktadır.
+
+---
+
+## Neden GWR?
+
+- OLS tüm iller için tek katsayı tahmin eder.
+- Ancak Moran’s I ve LISA analizleri, ilişkinin mekâna göre değişebileceğini göstermektedir.
+
+Bu nedenle yerel model kuruyoruz:
+
+$y_i=\beta_0(u_i,v_i)+\beta_1(u_i,v_i)x_{1i}+\beta_2(u_i,v_i)x_{2i}+\varepsilon_i$
+
+👉 Burada katsayılar artık sabit değil, **konuma bağlıdır**.
+
+---
+
+## GWR İçin Koordinat Sistemi Dönüşümü
+
+```{r echo=FALSE}
+tr_gwr <- st_transform(tr_sf, 3857)
+tr_sp <- as(tr_gwr, "Spatial")
+
+gwr_form <- case_rate ~ log_population + log_density
+```
+
+- GWR modelinde mesafeler kullanıldığı için verinin projeksiyonlu koordinat sistemine dönüştürülmesi gerekir.
+- Bu nedenle veri `EPSG:3857` sistemine dönüştürülmüştür.
+
+👉 Böylece mekânsal uzaklıklar anlamlı biçimde hesaplanabilir.
+
+---
+
+#### Bandwidth Seçimi
+
+```{r echo=TRUE}
+## GWR Bandwidth Seçimi (CV & Kernel)
+bw <- bw.gwr(
+  formula = gwr_form,   # Regresyon modeli
+  data = tr_sp,         # Mekânsal veri
+  adaptive = TRUE,      # Adaptif bandwidth (komşu sayısına göre)
+  approach = "CV",      # Cross-Validation ile bandwidth seçimi
+  kernel = "bisquare"   # Ağırlıklandırma fonksiyonu (kernel)
+)
+bw
+```
+
+- GWR modelindeki en kritik hiperparametrelerden biri **bandwidth**’tir.
+- Adaptive bandwidth kullanılması, düzensiz mekânsal dağılıma sahip verilerde daha uygundur.
+
+👉 Amaç, her gözlem için uygun komşuluk ölçeğini belirlemektir.
+
+---
+
+#### GWR Modelinin Tahmini
+```{r echo=TRUE}
+gwr_fit <- gwr.basic(
+  formula = gwr_form,   # Regresyon modeli
+  data = tr_sp,         # Mekânsal veri (Spatial format)
+  bw = bw,              # Önceden seçilmiş optimal bandwidth
+  adaptive = TRUE,      # Adaptif komşuluk yapısı
+  kernel = "bisquare"   # Ağırlıklandırma fonksiyonu
+)
+unlist(gwr_fit$GW.diagnostic)   # Model performans ölçütleri
+# Açıklama:
+# gwr.basic() fonksiyonu, her gözlem noktası için yerel regresyon modeli kurar.
+# Böylece katsayılar mekâna bağlı olarak değişir.
+
+# kernel = "bisquare":
+# - Ağırlıklandırma fonksiyonudur
+# - Yakın gözlemler yüksek ağırlık alır
+# - Belirli bir mesafeden sonra ağırlık sıfır olur
+# - Uzak gözlemlerin etkisi tamamen ortadan kaldırılır
+
+# Model çıktısı:
+# - Her il için ayrı β katsayıları tahmin edilir
+# - Mekânsal heterojenlik doğrudan modele dahil edilir
+
+# gwr_fit$GW.diagnostic:
+# - Model performans ölçütlerini içerir
+# - Genellikle:
+#   • RSS
+#   • AIC / AICc
+#   • R² ve Adjusted R²
+
+# Yorum:
+# - Daha düşük AICc → daha iyi model
+# - Daha yüksek R² → daha iyi açıklama gücü
+# - GWR, OLS'ye göre genellikle daha başarılıdır
+```
+
+- Bu adımda her il için **yerel katsayılar** tahmin edilmektedir.
+
+---
+
+## Yerel Katsayı Haritası: Log Density
+
+```{r echo=FALSE}
+tr_gwr$gwr_logpop  <- gwr_fit$SDF@data[["log_population"]]
+tr_gwr$gwr_logdens <- gwr_fit$SDF@data[["log_density"]]
+
+p_gwr_coef <- ggplot(tr_gwr) +
+  geom_sf(aes(fill = gwr_logdens), color = "white", linewidth = 0.1) +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red") +
+  labs(title = "GWR Local Coefficient Map: log_density", fill = "Coef") +
+  theme_void()
+
+p_gwr_coef
+```
+
+- Bu harita, `log_density` değişkeninin etkisinin mekâna göre değiştiğini göstermektedir.
+- Bazı illerde etki daha güçlü, bazı illerde ise daha zayıftır.
+
+👉 Bu sonuç, mekânsal heterojenliğin doğrudan bir göstergesidir.
+
+---
+
+## GWR Artıklarının Elde Edilmesi
+
+```{r echo=TRUE}
+gwr_cols <- names(gwr_fit$SDF@data)
+res_col  <- gwr_cols[grepl("residual", gwr_cols, ignore.case = TRUE)][1]
+pred_col <- gwr_cols[grepl("yhat|pred", gwr_cols, ignore.case = TRUE)][1]
+
+if (!is.na(res_col) && length(res_col) > 0) {
+  tr_gwr$gwr_resid <- gwr_fit$SDF@data[[res_col]]
+} else if (!is.na(pred_col) && length(pred_col) > 0) {
+  tr_gwr$gwr_resid <- tr_gwr$case_rate - gwr_fit$SDF@data[[pred_col]]
+} else {
+  stop("GWR residual column could not be identified.")
+}
+
+head(tr_gwr$gwr_resid) # manuel hesaplama
+head(gwr_fit$SDF$residual) # gwr_fit fonskiyon sonuçlarından direk elde etme
+```
+
+- Bu adımda GWR modelinin açıklayamadığı kısım, yani artıklar elde edilir.
+- Sonraki amaç, bu artıkların OLS artıklarına göre daha az mekânsal bağımlılık içerip içermediğini test etmektir.
+
+---
+
+## Global Moran’s I: GWR Artıkları
+
+```{r echo=FALSE}
+moran_gwr <- moran.test(tr_gwr$gwr_resid, lw, zero.policy = TRUE)
+moran_gwr
+```
+
+- Eğer GWR artıklarının Moran’s I değeri daha küçükse,
+  model mekânsal yapıyı daha iyi açıklamış demektir.
+
+- Eğer anlamsız hale gelmişse:
+  - residual mekânsal bağımlılık büyük ölçüde giderilmiştir
+  - GWR modeli OLS’ye göre belirgin biçimde daha başarılıdır
+
+👉 Bu, GWR’nin pratik üstünlüğünü ölçen temel karşılaştırmadır.
+
+---
+
+## OLS ve GWR Artıkları: Moran Karşılaştırması
+
+```{r echo=FALSE}
+moran_compare <- data.frame(
+  Model = c("OLS residuals", "GWR residuals"),
+  Moran_I = c(unname(moran_ols$estimate[1]), unname(moran_gwr$estimate[1])),
+  p_value = c(moran_ols$p.value, moran_gwr$p.value)
+)
+
+moran_compare
+```
+
+- Bu tablo, iki modelin residual mekânsal bağımlılık açısından doğrudan karşılaştırılmasını sağlar.
+
+Beklenen yapı:
+- OLS → daha yüksek Moran’s I
+- GWR → daha düşük Moran’s I
+
+👉 Böylece hangi modelin mekânsal yapıyı daha iyi açıkladığı netleşir.
+
+---
+
+## Görsel Karşılaştırma
+
+```{r echo=FALSE}
+p_compare <- ggplot(moran_compare, aes(x = Model, y = Moran_I, fill = Model)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = round(Moran_I, 4)), vjust = -0.5, size = 6) +
+  labs(
+    title = "Residual Global Moran's I: OLS vs GWR",
+    y = "Moran's I",
+    x = NULL
+  ) +
+  theme_minimal()
+
+p_compare
+```
+
+- Bu grafik, mekânsal bağımlılığın model değişimine nasıl tepki verdiğini görsel olarak göstermektedir.
+
+👉 Çubuğun küçülmesi, modelin artık mekânsal yapıyı daha iyi açıkladığı anlamına gelir.
+
+---
+
+## Genel Değerlendirme
+
+Bu uygulama bize şu temel sonuçları göstermektedir:
+
+- OLS modeli, tüm Türkiye için tek bir ilişki kurduğu için
+  mekânsal farklılıkları yeterince açıklayamamaktadır.
+
+- Global Moran’s I ve LISA sonuçları,
+  artıkların mekânda rastgele dağılmadığını göstermektedir.
+
+- GWR modeli ise katsayıları yerelleştirerek,
+  mekânsal heterojenliği daha başarılı biçimde modellemektedir.
+
+👉 Yani global modelden yerel modele geçiş, yalnızca teorik değil, aynı zamanda uygulamalı olarak da gerekçelidir.
+
+---
+
+## Sonuç
+
+Gerçek veri uygulamasından çıkarılan temel mesaj şudur:
+
+### Mekânsal veri analizinde tek bir global model çoğu zaman yeterli değildir.
+
+Daha uygun akış:
+
+**OLS → Moran’s I → LISA → GWR → Residual Moran Comparison**
+
+Bu yapı sayesinde:
+- önce mekânsal bağımlılık test edilir,
+- sonra bağımlılığın yeri belirlenir,
+- en sonunda yerel model ile heterojenlik açıklanır.
+
+👉 Böylece hem **mekânsal bağımlılık** hem de **mekânsal heterojenlik** birlikte değerlendirilmiş olur.
+
+---
+
+## Teşekkürler
+
+### Dinlediğiniz için teşekkür ederim.
+
+#### Sorular?
+
+#### GitHub
+
+👉 https://github.com/byuzbasi/firat_sunum_2026
+
+```{r echo=FALSE, fig.align="center"}
+library(qrcode)
+qr <- qr_code("https://github.com/byuzbasi/firat_sunum_2026")
+plot(qr)
+```
